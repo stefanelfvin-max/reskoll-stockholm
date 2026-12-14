@@ -88,6 +88,20 @@
     cursor: pointer;
     margin-top: 4px;
   }
+  .ticket {
+    display: block;
+    text-align: center;
+    padding: 14px;
+    font-size: 1.05rem;
+    font-weight: 700;
+    border-radius: 10px;
+    border: 2px solid var(--ok);
+    color: var(--ok);
+    text-decoration: none;
+    margin-top: 10px;
+  }
+  .ticket-hint { color: var(--muted); font-size: 0.95rem; margin-top: 8px; }
+  .ticket-hint b { color: var(--text); }
   .foot { color: var(--muted); font-size: 0.85rem; margin-top: 14px; }
 </style>
 </head>
@@ -103,6 +117,12 @@
   <div id="list"><div class="msg">Hämtar resor…</div></div>
 
   <button class="refresh" id="btnRefresh" type="button">Uppdatera</button>
+
+  <a class="ticket" href="https://malardalstrafik.se/" target="_blank" rel="noopener">Köp tågbiljett (Mälardalstrafik)</a>
+  <div class="ticket-hint">
+    <b>Tåget:</b> köp biljett innan du kliver på – den går inte att köpa ombord.<br>
+    <b>Bussen:</b> blippa bankkortet vid påstigning, eller köp i Sörmlandstrafikens app.
+  </div>
 
   <div class="foot" id="foot">
     Tider: ResRobot. Tåginfo: Trafikverket.
