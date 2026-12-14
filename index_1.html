@@ -1,0 +1,499 @@
+<!DOCTYPE html>
+<html lang="sv">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="theme-color" content="#11161d">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="manifest" href="manifest.json">
+<title>Reskoll: Tystberga – Stockholm C</title>
+<style>
+  :root {
+    --bg: #11161d;
+    --card: #1a222d;
+    --border: #2c3849;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #3b82f6;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --danger: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    margin: 0;
+    padding: 16px;
+    line-height: 1.4;
+    font-size: 18px;
+  }
+  .container { max-width: 560px; margin: 0 auto; }
+  h1 { font-size: 1.3rem; margin: 0 0 14px; }
+
+  /* Riktningsknappar */
+  .dirs { display: flex; gap: 8px; margin-bottom: 16px; }
+  .dirs button {
+    flex: 1;
+    padding: 16px 8px;
+    font-size: 1.05rem;
+    font-weight: 700;
+    border-radius: 10px;
+    border: 2px solid var(--border);
+    background: var(--card);
+    color: var(--text);
+    cursor: pointer;
+    touch-action: manipulation;
+  }
+  .dirs button.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+
+  /* En resa */
+  .trip {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px;
+    margin-bottom: 12px;
+  }
+  .trip-top { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
+  .dep { font-size: 2.6rem; font-weight: 800; line-height: 1; }
+  .until.day { color: var(--warn); }
+  .until { font-size: 1.1rem; color: var(--ok); font-weight: 700; text-align: right; }
+  .arr { color: var(--muted); margin: 6px 0 10px; font-size: 1rem; }
+  .legs { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--border); }
+  .legs li { padding: 7px 0 0; font-size: 1rem; }
+  .legs .change { color: var(--muted); font-size: 0.92rem; }
+
+  .status { border-radius: 8px; padding: 8px 10px; margin: 0 0 10px; font-size: 1rem; font-weight: 600; }
+  .status.ok     { color: var(--ok); padding: 0; font-weight: 600; }
+  .status.warn   { background: rgba(245,158,11,0.15); border: 1px solid var(--warn); color: var(--warn); }
+  .status.danger { background: rgba(239,68,68,0.15); border: 1px solid var(--danger); color: #fca5a5; }
+  .status .dev   { display: block; font-weight: 400; font-size: 0.9rem; margin-top: 2px; }
+  .msg { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; margin-bottom: 12px; }
+  .msg.err { border-color: var(--danger); }
+
+  .refresh {
+    width: 100%;
+    padding: 14px;
+    font-size: 1.05rem;
+    font-weight: 700;
+    border-radius: 10px;
+    border: none;
+    background: var(--accent);
+    color: #fff;
+    cursor: pointer;
+    margin-top: 4px;
+  }
+  .foot { color: var(--muted); font-size: 0.85rem; margin-top: 14px; }
+</style>
+</head>
+<body>
+<div class="container">
+  <h1>Reskoll</h1>
+
+  <div class="dirs">
+    <button id="btnTo" type="button">Till Stockholm</button>
+    <button id="btnHome" type="button">Hem till Tystberga</button>
+  </div>
+
+  <div id="list"><div class="msg">Hämtar resor…</div></div>
+
+  <button class="refresh" id="btnRefresh" type="button">Uppdatera</button>
+
+  <div class="foot" id="foot">
+    Tider: ResRobot. Tåginfo: Trafikverket.
+  </div>
+</div>
+
+<script>
+// ===================== INSTÄLLNINGAR =====================
+// Egen nyckel: gratis på https://developer.trafiklab.se (ResRobot v2.1)
+const API_KEY = "46247c6e-6ced-4e81-ad31-e015e4f293b7";
+
+// Hållplats-ID från ResRobot
+const TYSTBERGA = "740020767"; // Tystberga övre (Nyköping kn)
+const STHLM_C   = "740000001"; // Stockholm Centralstation
+
+const SHOW_TRIPS     = 3;    // antal resor som visas
+const MAX_CHANGES    = 1;    // högst ett byte
+const MAX_MINUTES    = 120;  // längre resor räknas som skräp (t.ex. natt i Vagnhärad)
+const MAX_API_CALLS  = 4;    // tak per uppdatering (kvot: 25 000 anrop/30 dagar)
+
+const ENDPOINT = "https://api.resrobot.se/v2.1/trip";
+
+// Trafikverket – samma nyckel som Morgonkoll E4
+const TV_KEY      = "1ef9a5749111400c9f3a28ecc316ca32";
+const TV_ENDPOINT = "https://api.trafikinfo.trafikverket.se/v2/data.json";
+const MIN_CHANGE  = 2; // minsta byte (min) som räknas som säkert
+
+// ===================== TID =====================
+// All tid räknas som svensk tid, oavsett vilken tidszon mobilen står i.
+// Vi gör om "2026-12-14" + "20:51:00" till ett tal (minuter) som går att jämföra.
+function toMinutes(dateStr, timeStr) {
+  const [y, m, d] = dateStr.split("-").map(Number);
+  const [h, mi] = timeStr.split(":").map(Number);
+  return Date.UTC(y, m - 1, d, h, mi) / 60000;
+}
+
+function stockholmNow() {
+  const parts = new Intl.DateTimeFormat("sv-SE", {
+    timeZone: "Europe/Stockholm",
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", hourCycle: "h23"
+  }).formatToParts(new Date());
+  const p = {};
+  for (const x of parts) p[x.type] = x.value;
+  const date = `${p.year}-${p.month}-${p.day}`;
+  const time = `${p.hour}:${p.minute}`;
+  return { date, time, min: toMinutes(date, time) };
+}
+
+// Minuter -> {date:"YYYY-MM-DD", time:"HH:MM"}
+function fromMinutes(min) {
+  const d = new Date(min * 60000);
+  const pad = n => String(n).padStart(2, "0");
+  return {
+    date: `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`,
+    time: `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`
+  };
+}
+
+const hhmm = t => t.slice(0, 5); // "20:51:00" -> "20:51"
+
+function untilText(minutes) {
+  if (minutes <= 0) return "går nu";
+  if (minutes < 60) return `om ${minutes} min`;
+  const h = Math.floor(minutes / 60), m = minutes % 60;
+  return m ? `om ${h} tim ${m} min` : `om ${h} tim`;
+}
+
+const WEEKDAYS = ["sön", "mån", "tis", "ons", "tor", "fre", "lör"];
+function dayLabel(dateStr, today) {
+  if (dateStr === today) return "";
+  const todayMin = toMinutes(today, "00:00");
+  const diffDays = Math.round((toMinutes(dateStr, "00:00") - todayMin) / 1440);
+  if (diffDays === 1) return "i morgon";
+  const wd = new Date(toMinutes(dateStr, "00:00") * 60000).getUTCDay();
+  return WEEKDAYS[wd];
+}
+
+// ===================== TEXT =====================
+// Text från API:et skrivs in i sidan – gör den ofarlig först
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+// Kortare hållplatsnamn: "Vagnhärad station (Trosa kn)" -> "Vagnhärad"
+function shortStop(name) {
+  return String(name)
+    .replace(/\s*\([^)]*\)\s*$/, "")
+    .replace(/ Centralstation$/, " C")
+    .replace(/ station$/, "");
+}
+
+// Färdmedel i klartext, utifrån ResRobots produktklass (cls)
+function vehicle(leg) {
+  const prod = (leg.Product && leg.Product[0]) || {};
+  const num = prod.displayNumber || leg.number || "";
+  const cls = String(prod.cls || "");
+  if (cls === "128") return `Buss ${num}`;
+  if (cls === "32")  return `T-bana ${num}`;
+  if (["1", "2", "4", "16"].includes(cls)) return `Tåg ${num}`;
+  return leg.name || "Resa";
+}
+
+// ===================== DATA =====================
+async function fetchTrips(from, to, date, time) {
+  const url = `${ENDPOINT}?originId=${from}&destId=${to}` +
+              `&date=${date}&time=${time}&numF=6&maxChange=${MAX_CHANGES}` +
+              `&format=json&accessId=${API_KEY}`;
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`ResRobot svarade med fel ${res.status}`);
+  const data = await res.json();
+  return data.Trip || [];
+}
+
+// Gör om en resa från API:et till det vi behöver visa – och sortera bort skräp
+function simplify(trip) {
+  const legs = (trip.LegList && trip.LegList.Leg) || [];
+  const rides = legs.filter(l => l.type === "JNY");
+  if (rides.length === 0) return null;
+
+  const o = trip.Origin, d = trip.Destination;
+  const depMin = toMinutes(o.date, o.time);
+  const arrMin = toMinutes(d.date, d.time);
+  const duration = arrMin - depMin;
+
+  const ok = rides.length - 1 <= MAX_CHANGES && duration <= MAX_MINUTES;
+  if (!ok) return { depMin, valid: false };
+
+  const steps = [];
+  rides.forEach((leg, i) => {
+    if (i > 0) {
+      const prev = rides[i - 1];
+      const wait = toMinutes(leg.Origin.date, leg.Origin.time) -
+                   toMinutes(prev.Destination.date, prev.Destination.time);
+      steps.push({ change: true, text: `Byte i ${shortStop(leg.Origin.name)}, ${wait} min` });
+    }
+    steps.push({
+      change: false,
+      text: `${vehicle(leg)} ${hhmm(leg.Origin.time)} → ${shortStop(leg.Destination.name)} ${hhmm(leg.Destination.time)}`
+    });
+  });
+
+  const legs2 = rides.map(leg => {
+    const cls = String(((leg.Product && leg.Product[0]) || {}).cls || "");
+    return {
+      isTrain: ["1", "2", "4", "16"].includes(cls),
+      num: String(((leg.Product && leg.Product[0]) || {}).displayNumber || leg.number || ""),
+      depKey: `${leg.Origin.date}T${hhmm(leg.Origin.time)}`,
+      arrKey: `${leg.Destination.date}T${hhmm(leg.Destination.time)}`,
+      depMin: toMinutes(leg.Origin.date, leg.Origin.time),
+      arrMin: toMinutes(leg.Destination.date, leg.Destination.time),
+      depTime: hhmm(leg.Origin.time),
+      from: shortStop(leg.Origin.name)
+    };
+  });
+
+  return {
+    valid: true,
+    legs: legs2,
+    key: `${o.date} ${o.time} ${d.date} ${d.time}`,
+    depMin,
+    depDate: o.date,
+    depTime: hhmm(o.time),
+    arrTime: hhmm(d.time),
+    duration,
+    steps
+  };
+}
+
+// Hämtar tills vi har tillräckligt många vettiga resor (eller nått taket)
+async function findTrips(from, to) {
+  const now = stockholmNow();
+  let searchMin = now.min;
+  const found = new Map();
+
+  for (let call = 0; call < MAX_API_CALLS && found.size < SHOW_TRIPS; call++) {
+    const { date, time } = fromMinutes(searchMin);
+    const trips = await fetchTrips(from, to, date, time);
+    if (trips.length === 0) break;
+
+    let latestDep = searchMin;
+    for (const t of trips) {
+      const s = simplify(t);
+      if (!s) continue;
+      latestDep = Math.max(latestDep, s.depMin);
+      if (s.valid && !found.has(s.key)) found.set(s.key, s);
+    }
+    searchMin = latestDep + 1; // nästa sökning börjar efter sista avgången
+  }
+
+  const list = [...found.values()].sort((a, b) => a.depMin - b.depMin);
+  return { now, trips: list.slice(0, SHOW_TRIPS) };
+}
+
+// ===================== TÅG I REALTID (Trafikverket) =====================
+// Text från Trafikverket: "2026-12-14T21:37:00.000+01:00" -> minuter (svensk tid)
+function tvMinutes(iso) {
+  if (!iso) return null;
+  return toMinutes(iso.slice(0, 10), iso.slice(11, 16));
+}
+
+// Hämtar alla tåg på de visade resorna i ETT anrop
+async function fetchTrainAnnouncements(trips) {
+  const trains = trips.flatMap(t => t.legs.filter(l => l.isTrain));
+  if (trains.length === 0) return [];
+
+  const nums = [...new Set(trains.map(l => l.num))];
+  const first = Math.min(...trains.map(l => l.depMin)) - 180;
+  const last  = Math.max(...trains.map(l => l.arrMin)) + 180;
+  const iso = m => { const f = fromMinutes(m); return `${f.date}T${f.time}:00`; };
+
+  const query = `
+    <QUERY objecttype="TrainAnnouncement" schemaversion="1.9">
+      <FILTER>
+        <AND>
+          <OR>${nums.map(n => `<EQ name="AdvertisedTrainIdent" value="${esc(n)}" />`).join("")}</OR>
+          <GT name="AdvertisedTimeAtLocation" value="${iso(first)}" />
+          <LT name="AdvertisedTimeAtLocation" value="${iso(last)}" />
+        </AND>
+      </FILTER>
+      <INCLUDE>AdvertisedTrainIdent</INCLUDE>
+      <INCLUDE>ActivityType</INCLUDE>
+      <INCLUDE>AdvertisedTimeAtLocation</INCLUDE>
+      <INCLUDE>EstimatedTimeAtLocation</INCLUDE>
+      <INCLUDE>TimeAtLocation</INCLUDE>
+      <INCLUDE>Canceled</INCLUDE>
+      <INCLUDE>Deviation</INCLUDE>
+    </QUERY>`;
+
+  const xml = `<REQUEST><LOGIN authenticationkey="${TV_KEY}" />${query}</REQUEST>`;
+  const res = await fetch(TV_ENDPOINT, { method: "POST", headers: { "Content-Type": "text/xml" }, body: xml });
+  if (!res.ok) throw new Error(`Trafikverket svarade med fel ${res.status}`);
+  const data = await res.json();
+  const result = data.RESPONSE?.RESULT?.[0];
+  if (result?.ERROR) throw new Error(result.ERROR.MESSAGE);
+  return result?.TrainAnnouncement || [];
+}
+
+// Hitta Trafikverkets rad för ett tåg vid en viss tid (±2 min tolerans)
+function findAnn(anns, num, activity, minutes) {
+  let best = null, bestDiff = 3;
+  for (const a of anns) {
+    if (a.AdvertisedTrainIdent !== num || a.ActivityType !== activity) continue;
+    const diff = Math.abs(tvMinutes(a.AdvertisedTimeAtLocation) - minutes);
+    if (diff < bestDiff) { best = a; bestDiff = diff; }
+  }
+  return best;
+}
+
+// Förväntad tid: faktisk tid om den finns, annars beräknad, annars tidtabell
+function expected(a) {
+  if (!a) return null;
+  return tvMinutes(a.TimeAtLocation) ?? tvMinutes(a.EstimatedTimeAtLocation) ?? tvMinutes(a.AdvertisedTimeAtLocation);
+}
+
+const clock = m => fromMinutes(m).time;
+
+// Bedöm en resa: { level: "ok"|"warn"|"danger", text, devs[] } eller null om data saknas
+function assessTrip(trip, anns, nowMin) {
+  let level = "ok", texts = [], devs = new Set(), found = false;
+  const raise = (lvl, txt) => {
+    const rank = { ok: 0, warn: 1, danger: 2 };
+    if (rank[lvl] > rank[level]) level = lvl;
+    texts.push(txt);
+  };
+
+  trip.legs.forEach((leg, i) => {
+    if (!leg.isTrain) return;
+    const dep = findAnn(anns, leg.num, "Avgang", leg.depMin);
+    const arr = findAnn(anns, leg.num, "Ankomst", leg.arrMin);
+    if (!dep && !arr) return;
+    found = true;
+
+    for (const a of [dep, arr]) {
+      (a?.Deviation || []).forEach(d => d.Description && devs.add(d.Description));
+    }
+
+    if (dep?.Canceled || arr?.Canceled) {
+      raise("danger", `Tåg ${leg.num} är inställt`);
+      return;
+    }
+
+    const depLate = dep ? expected(dep) - leg.depMin : 0;
+    const arrExp  = arr ? expected(arr) : null;
+    const arrLate = arrExp !== null ? arrExp - leg.arrMin : 0;
+
+    const next = trip.legs[i + 1];
+    if (next && arrExp !== null) {
+      // Tåget följs av ett byte – hinns det?
+      const margin = next.depMin - arrExp;
+      if (margin < MIN_CHANGE) {
+        raise("danger", `Tåg ${leg.num} beräknas fram i ${next.from} ${clock(arrExp)}. Bussen går ${next.depTime} – bytet kan missas!`);
+      } else if (arrLate >= 2) {
+        raise("warn", `Tåg ${leg.num} ca ${arrLate} min sent, bytet bör hinnas (${margin} min)`);
+      }
+    } else if (Math.max(depLate, arrLate) >= 2) {
+      const late = Math.max(depLate, arrLate);
+      raise("warn", `Tåg ${leg.num} ca ${late} min sent` + (depLate >= 2 ? `, avgår ${clock(expected(dep))}` : ""));
+    }
+  });
+
+  if (!found) return null;
+  if (texts.length === 0) {
+    if (trip.depMin - nowMin > 180) return null; // "i tid" säger inget om en resa långt fram
+    texts.push("✓ Tåget i tid");
+  }
+  return { level, text: texts.join(". "), devs: [...devs] };
+}
+
+// ===================== VISNING =====================
+function render(result, direction) {
+  const { now, trips, anns } = result;
+  const el = document.getElementById("list");
+
+  if (trips.length === 0) {
+    el.innerHTML = `<div class="msg">Hittade inga resor just nu. Försök igen om en stund.</div>`;
+    return;
+  }
+
+  let html = "";
+  if (trips[0].depDate !== now.date) {
+    html += `<div class="msg">Inga fler resor i kväll. Här är de första i morgon.</div>`;
+  }
+
+  for (const t of trips) {
+    const day = dayLabel(t.depDate, now.date);
+    const st = anns ? assessTrip(t, anns, now.min) : null;
+    const stHtml = st
+      ? `<div class="status ${st.level}">${esc(st.text)}${st.devs.map(d => `<span class="dev">${esc(d)}</span>`).join("")}</div>`
+      : "";
+    html += `
+      <div class="trip">
+        <div class="trip-top">
+          <div class="dep">${esc(t.depTime)}</div>
+          ${day
+            ? `<div class="until day">${esc(day)}</div>`
+            : `<div class="until">${esc(untilText(t.depMin - now.min))}</div>`}
+        </div>
+        <div class="arr">Framme ${esc(t.arrTime)} · ${esc(untilText(t.duration).replace("om ", ""))} resa</div>
+        ${stHtml}
+        <ul class="legs">
+          ${t.steps.map(s => `<li class="${s.change ? "change" : ""}">${esc(s.text)}</li>`).join("")}
+        </ul>
+      </div>`;
+  }
+  el.innerHTML = html;
+}
+
+// ===================== STYRNING =====================
+let direction = "to";
+try { direction = localStorage.getItem("reskoll-dir") || "to"; } catch (e) {}
+
+function setButtons() {
+  document.getElementById("btnTo").classList.toggle("active", direction === "to");
+  document.getElementById("btnHome").classList.toggle("active", direction === "home");
+}
+
+async function load() {
+  setButtons();
+  const el = document.getElementById("list");
+  el.innerHTML = `<div class="msg">Hämtar resor…</div>`;
+  const [from, to] = direction === "to" ? [TYSTBERGA, STHLM_C] : [STHLM_C, TYSTBERGA];
+  try {
+    const result = await findTrips(from, to);
+    render(result, direction);                       // visa resorna direkt
+    let tvNote = "Tåginfo: Trafikverket.";
+    try {
+      result.anns = await fetchTrainAnnouncements(result.trips);
+      render(result, direction);                     // rita om med tågstatus
+    } catch (e) {
+      tvNote = `Tåginfo kunde inte hämtas (${e.message}).`;
+    }
+    document.getElementById("foot").textContent =
+      `Uppdaterad ${result.now.time}. Tider: ResRobot. ${tvNote} Bussar visas utan realtid.`;
+  } catch (e) {
+    el.innerHTML = `<div class="msg err">Kunde inte hämta resor: ${esc(e.message)}</div>`;
+  }
+}
+
+function choose(dir) {
+  direction = dir;
+  try { localStorage.setItem("reskoll-dir", dir); } catch (e) {}
+  load();
+}
+
+document.getElementById("btnTo").addEventListener("click", () => choose("to"));
+document.getElementById("btnHome").addEventListener("click", () => choose("home"));
+document.getElementById("btnRefresh").addEventListener("click", load);
+
+load();
+</script>
+</body>
+</html>
