@@ -63,6 +63,11 @@
   .legs li { padding: 7px 0 0; font-size: 1rem; }
   .legs .change { color: var(--muted); font-size: 0.92rem; }
 
+  .status { border-radius: 8px; padding: 8px 10px; margin: 0 0 10px; font-size: 1rem; font-weight: 600; }
+  .status.ok     { color: var(--ok); padding: 0; font-weight: 600; }
+  .status.warn   { background: rgba(245,158,11,0.15); border: 1px solid var(--warn); color: var(--warn); }
+  .status.danger { background: rgba(239,68,68,0.15); border: 1px solid var(--danger); color: #fca5a5; }
+  .status .dev   { display: block; font-weight: 400; font-size: 0.9rem; margin-top: 2px; }
   .msg { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; margin-bottom: 12px; }
   .msg.err { border-color: var(--danger); }
 
@@ -95,7 +100,7 @@
   <button class="refresh" id="btnRefresh" type="button">Uppdatera</button>
 
   <div class="foot" id="foot">
-    Tider enligt tidtabell (ResRobot). Förseningar visas inte ännu.
+    Tider: ResRobot. Tåginfo: Trafikverket.
   </div>
 </div>
 
@@ -114,6 +119,11 @@ const MAX_MINUTES    = 120;  // längre resor räknas som skräp (t.ex. natt i V
 const MAX_API_CALLS  = 4;    // tak per uppdatering (kvot: 25 000 anrop/30 dagar)
 
 const ENDPOINT = "https://api.resrobot.se/v2.1/trip";
+
+// Trafikverket – samma nyckel som Morgonkoll E4
+const TV_KEY      = "1ef9a5749111400c9f3a28ecc316ca32";
+const TV_ENDPOINT = "https://api.trafikinfo.trafikverket.se/v2/data.json";
+const MIN_CHANGE  = 2; // minsta byte (min) som räknas som säkert
 
 // ===================== TID =====================
 // All tid räknas som svensk tid, oavsett vilken tidszon mobilen står i.
@@ -231,8 +241,23 @@ function simplify(trip) {
     });
   });
 
+  const legs2 = rides.map(leg => {
+    const cls = String(((leg.Product && leg.Product[0]) || {}).cls || "");
+    return {
+      isTrain: ["1", "2", "4", "16"].includes(cls),
+      num: String(((leg.Product && leg.Product[0]) || {}).displayNumber || leg.number || ""),
+      depKey: `${leg.Origin.date}T${hhmm(leg.Origin.time)}`,
+      arrKey: `${leg.Destination.date}T${hhmm(leg.Destination.time)}`,
+      depMin: toMinutes(leg.Origin.date, leg.Origin.time),
+      arrMin: toMinutes(leg.Destination.date, leg.Destination.time),
+      depTime: hhmm(leg.Origin.time),
+      from: shortStop(leg.Origin.name)
+    };
+  });
+
   return {
     valid: true,
+    legs: legs2,
     key: `${o.date} ${o.time} ${d.date} ${d.time}`,
     depMin,
     depDate: o.date,
@@ -268,9 +293,124 @@ async function findTrips(from, to) {
   return { now, trips: list.slice(0, SHOW_TRIPS) };
 }
 
+// ===================== TÅG I REALTID (Trafikverket) =====================
+// Text från Trafikverket: "2026-12-14T21:37:00.000+01:00" -> minuter (svensk tid)
+function tvMinutes(iso) {
+  if (!iso) return null;
+  return toMinutes(iso.slice(0, 10), iso.slice(11, 16));
+}
+
+// Hämtar alla tåg på de visade resorna i ETT anrop
+async function fetchTrainAnnouncements(trips) {
+  const trains = trips.flatMap(t => t.legs.filter(l => l.isTrain));
+  if (trains.length === 0) return [];
+
+  const nums = [...new Set(trains.map(l => l.num))];
+  const first = Math.min(...trains.map(l => l.depMin)) - 180;
+  const last  = Math.max(...trains.map(l => l.arrMin)) + 180;
+  const iso = m => { const f = fromMinutes(m); return `${f.date}T${f.time}:00`; };
+
+  const query = `
+    <QUERY objecttype="TrainAnnouncement" schemaversion="1.9">
+      <FILTER>
+        <AND>
+          <OR>${nums.map(n => `<EQ name="AdvertisedTrainIdent" value="${esc(n)}" />`).join("")}</OR>
+          <GT name="AdvertisedTimeAtLocation" value="${iso(first)}" />
+          <LT name="AdvertisedTimeAtLocation" value="${iso(last)}" />
+        </AND>
+      </FILTER>
+      <INCLUDE>AdvertisedTrainIdent</INCLUDE>
+      <INCLUDE>ActivityType</INCLUDE>
+      <INCLUDE>AdvertisedTimeAtLocation</INCLUDE>
+      <INCLUDE>EstimatedTimeAtLocation</INCLUDE>
+      <INCLUDE>TimeAtLocation</INCLUDE>
+      <INCLUDE>Canceled</INCLUDE>
+      <INCLUDE>Deviation</INCLUDE>
+    </QUERY>`;
+
+  const xml = `<REQUEST><LOGIN authenticationkey="${TV_KEY}" />${query}</REQUEST>`;
+  const res = await fetch(TV_ENDPOINT, { method: "POST", headers: { "Content-Type": "text/xml" }, body: xml });
+  if (!res.ok) throw new Error(`Trafikverket svarade med fel ${res.status}`);
+  const data = await res.json();
+  const result = data.RESPONSE?.RESULT?.[0];
+  if (result?.ERROR) throw new Error(result.ERROR.MESSAGE);
+  return result?.TrainAnnouncement || [];
+}
+
+// Hitta Trafikverkets rad för ett tåg vid en viss tid (±2 min tolerans)
+function findAnn(anns, num, activity, minutes) {
+  let best = null, bestDiff = 3;
+  for (const a of anns) {
+    if (a.AdvertisedTrainIdent !== num || a.ActivityType !== activity) continue;
+    const diff = Math.abs(tvMinutes(a.AdvertisedTimeAtLocation) - minutes);
+    if (diff < bestDiff) { best = a; bestDiff = diff; }
+  }
+  return best;
+}
+
+// Förväntad tid: faktisk tid om den finns, annars beräknad, annars tidtabell
+function expected(a) {
+  if (!a) return null;
+  return tvMinutes(a.TimeAtLocation) ?? tvMinutes(a.EstimatedTimeAtLocation) ?? tvMinutes(a.AdvertisedTimeAtLocation);
+}
+
+const clock = m => fromMinutes(m).time;
+
+// Bedöm en resa: { level: "ok"|"warn"|"danger", text, devs[] } eller null om data saknas
+function assessTrip(trip, anns, nowMin) {
+  let level = "ok", texts = [], devs = new Set(), found = false;
+  const raise = (lvl, txt) => {
+    const rank = { ok: 0, warn: 1, danger: 2 };
+    if (rank[lvl] > rank[level]) level = lvl;
+    texts.push(txt);
+  };
+
+  trip.legs.forEach((leg, i) => {
+    if (!leg.isTrain) return;
+    const dep = findAnn(anns, leg.num, "Avgang", leg.depMin);
+    const arr = findAnn(anns, leg.num, "Ankomst", leg.arrMin);
+    if (!dep && !arr) return;
+    found = true;
+
+    for (const a of [dep, arr]) {
+      (a?.Deviation || []).forEach(d => d.Description && devs.add(d.Description));
+    }
+
+    if (dep?.Canceled || arr?.Canceled) {
+      raise("danger", `Tåg ${leg.num} är inställt`);
+      return;
+    }
+
+    const depLate = dep ? expected(dep) - leg.depMin : 0;
+    const arrExp  = arr ? expected(arr) : null;
+    const arrLate = arrExp !== null ? arrExp - leg.arrMin : 0;
+
+    const next = trip.legs[i + 1];
+    if (next && arrExp !== null) {
+      // Tåget följs av ett byte – hinns det?
+      const margin = next.depMin - arrExp;
+      if (margin < MIN_CHANGE) {
+        raise("danger", `Tåg ${leg.num} beräknas fram i ${next.from} ${clock(arrExp)}. Bussen går ${next.depTime} – bytet kan missas!`);
+      } else if (arrLate >= 2) {
+        raise("warn", `Tåg ${leg.num} ca ${arrLate} min sent, bytet bör hinnas (${margin} min)`);
+      }
+    } else if (Math.max(depLate, arrLate) >= 2) {
+      const late = Math.max(depLate, arrLate);
+      raise("warn", `Tåg ${leg.num} ca ${late} min sent` + (depLate >= 2 ? `, avgår ${clock(expected(dep))}` : ""));
+    }
+  });
+
+  if (!found) return null;
+  if (texts.length === 0) {
+    if (trip.depMin - nowMin > 180) return null; // "i tid" säger inget om en resa långt fram
+    texts.push("✓ Tåget i tid");
+  }
+  return { level, text: texts.join(". "), devs: [...devs] };
+}
+
 // ===================== VISNING =====================
 function render(result, direction) {
-  const { now, trips } = result;
+  const { now, trips, anns } = result;
   const el = document.getElementById("list");
 
   if (trips.length === 0) {
@@ -285,6 +425,10 @@ function render(result, direction) {
 
   for (const t of trips) {
     const day = dayLabel(t.depDate, now.date);
+    const st = anns ? assessTrip(t, anns, now.min) : null;
+    const stHtml = st
+      ? `<div class="status ${st.level}">${esc(st.text)}${st.devs.map(d => `<span class="dev">${esc(d)}</span>`).join("")}</div>`
+      : "";
     html += `
       <div class="trip">
         <div class="trip-top">
@@ -294,6 +438,7 @@ function render(result, direction) {
             : `<div class="until">${esc(untilText(t.depMin - now.min))}</div>`}
         </div>
         <div class="arr">Framme ${esc(t.arrTime)} · ${esc(untilText(t.duration).replace("om ", ""))} resa</div>
+        ${stHtml}
         <ul class="legs">
           ${t.steps.map(s => `<li class="${s.change ? "change" : ""}">${esc(s.text)}</li>`).join("")}
         </ul>
@@ -318,9 +463,16 @@ async function load() {
   const [from, to] = direction === "to" ? [TYSTBERGA, STHLM_C] : [STHLM_C, TYSTBERGA];
   try {
     const result = await findTrips(from, to);
-    render(result, direction);
+    render(result, direction);                       // visa resorna direkt
+    let tvNote = "Tåginfo: Trafikverket.";
+    try {
+      result.anns = await fetchTrainAnnouncements(result.trips);
+      render(result, direction);                     // rita om med tågstatus
+    } catch (e) {
+      tvNote = `Tåginfo kunde inte hämtas (${e.message}).`;
+    }
     document.getElementById("foot").textContent =
-      `Uppdaterad ${result.now.time}. Tider enligt tidtabell (ResRobot). Förseningar visas inte ännu.`;
+      `Uppdaterad ${result.now.time}. Tider: ResRobot. ${tvNote} Bussar visas utan realtid.`;
   } catch (e) {
     el.innerHTML = `<div class="msg err">Kunde inte hämta resor: ${esc(e.message)}</div>`;
   }
