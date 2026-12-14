@@ -56,7 +56,7 @@
   }
   .trip-top { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
   .dep { font-size: 2.6rem; font-weight: 800; line-height: 1; }
-  .day { font-size: 1rem; color: var(--warn); font-weight: 700; margin-left: 6px; }
+  .until.day { color: var(--warn); }
   .until { font-size: 1.1rem; color: var(--ok); font-weight: 700; text-align: right; }
   .arr { color: var(--muted); margin: 6px 0 10px; font-size: 1rem; }
   .legs { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--border); }
@@ -288,8 +288,10 @@ function render(result, direction) {
     html += `
       <div class="trip">
         <div class="trip-top">
-          <div><span class="dep">${esc(t.depTime)}</span>${day ? `<span class="day">${esc(day)}</span>` : ""}</div>
-          <div class="until">${esc(untilText(t.depMin - now.min))}</div>
+          <div class="dep">${esc(t.depTime)}</div>
+          ${day
+            ? `<div class="until day">${esc(day)}</div>`
+            : `<div class="until">${esc(untilText(t.depMin - now.min))}</div>`}
         </div>
         <div class="arr">Framme ${esc(t.arrTime)} · ${esc(untilText(t.duration).replace("om ", ""))} resa</div>
         <ul class="legs">
