@@ -64,6 +64,8 @@
   .until.day { color: var(--warn); }
   .until { font-size: 1.1rem; color: var(--ok); font-weight: 700; text-align: right; }
   .arr { color: var(--muted); margin: 6px 0 10px; font-size: 1rem; }
+  .arr s { opacity: 0.7; }
+  .arr .late { color: var(--warn); font-weight: 700; }
   .legs { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--border); }
   .legs li { padding: 7px 0 0; font-size: 1rem; }
   .legs .change { color: var(--muted); font-size: 0.92rem; }
@@ -433,7 +435,29 @@ function assessTrip(trip, anns, nowMin) {
   return { level, text: texts.join(". "), devs: [...devs] };
 }
 
+// Beräknad ankomst om resan slutar med ett försenat tåg, annars null.
+// (Slutar resan med en buss vet vi inget – bussar saknar realtid.)
+function delayedArrival(trip, anns) {
+  const last = trip.legs[trip.legs.length - 1];
+  if (!last.isTrain) return null;
+  const arr = findAnn(anns, last.num, "Ankomst", last.arrMin);
+  if (!arr || arr.Canceled) return null;
+  const exp = expected(arr);
+  if (exp === null || exp - last.arrMin < 2) return null; // under 2 min räknas som i tid
+  return exp;
+}
+
 // ===================== VISNING =====================
+function arrLine(t, anns) {
+  const late = anns ? delayedArrival(t, anns) : null;
+  const dur = m => esc(untilText(m).replace("om ", ""));
+  if (late === null) {
+    return `<div class="arr">Framme ${esc(t.arrTime)} · ${dur(t.duration)} resa</div>`;
+  }
+  return `<div class="arr">Framme <s>${esc(t.arrTime)}</s> <span class="late">${esc(clock(late))}</span>` +
+         ` · ${dur(late - t.depMin)} resa</div>`;
+}
+
 function render(result, direction) {
   const { now, trips, anns } = result;
   const el = document.getElementById("list");
@@ -462,7 +486,7 @@ function render(result, direction) {
             ? `<div class="until day">${esc(day)}</div>`
             : `<div class="until">${esc(untilText(t.depMin - now.min))}</div>`}
         </div>
-        <div class="arr">Framme ${esc(t.arrTime)} · ${esc(untilText(t.duration).replace("om ", ""))} resa</div>
+        ${arrLine(t, anns)}
         ${stHtml}
         <ul class="legs">
           ${t.steps.map(s => `<li class="${s.change ? "change" : ""}">${esc(s.text)}</li>`).join("")}
