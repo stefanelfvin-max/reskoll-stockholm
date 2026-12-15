@@ -476,6 +476,9 @@ function render(result, direction) {
 let direction = "to";
 try { direction = localStorage.getItem("reskoll-dir") || "to"; } catch (e) {}
 
+let lastResult = null; // senast hämtade resor, så nedräkningen kan räknas om
+let lastLoad = 0;      // när vi senast hämtade (ms)
+
 function setButtons() {
   document.getElementById("btnTo").classList.toggle("active", direction === "to");
   document.getElementById("btnHome").classList.toggle("active", direction === "home");
@@ -483,15 +486,20 @@ function setButtons() {
 
 async function load() {
   setButtons();
+  lastLoad = Date.now();
+  const myDir = direction; // om man byter riktning under hämtningen ska svaret slängas
   const el = document.getElementById("list");
-  el.innerHTML = `<div class="msg">Hämtar resor…</div>`;
+  if (!lastResult) el.innerHTML = `<div class="msg">Hämtar resor…</div>`;
   const [from, to] = direction === "to" ? [TYSTBERGA, STHLM_C] : [STHLM_C, TYSTBERGA];
   try {
     const result = await findTrips(from, to);
+    if (myDir !== direction) return;
+    lastResult = result;
     render(result, direction);                       // visa resorna direkt
     let tvNote = "Tåginfo: Trafikverket.";
     try {
       result.anns = await fetchTrainAnnouncements(result.trips);
+      if (myDir !== direction) return;
       render(result, direction);                     // rita om med tågstatus
     } catch (e) {
       tvNote = `Tåginfo kunde inte hämtas (${e.message}).`;
@@ -499,12 +507,14 @@ async function load() {
     document.getElementById("foot").textContent =
       `Uppdaterad ${result.now.time}. Tider: ResRobot. ${tvNote} Bussar visas utan realtid.`;
   } catch (e) {
+    if (myDir !== direction) return;
     el.innerHTML = `<div class="msg err">Kunde inte hämta resor: ${esc(e.message)}</div>`;
   }
 }
 
 function choose(dir) {
   direction = dir;
+  lastResult = null;
   try { localStorage.setItem("reskoll-dir", dir); } catch (e) {}
   load();
 }
@@ -512,6 +522,23 @@ function choose(dir) {
 document.getElementById("btnTo").addEventListener("click", () => choose("to"));
 document.getElementById("btnHome").addEventListener("click", () => choose("home"));
 document.getElementById("btnRefresh").addEventListener("click", load);
+
+// Räkna om "om X min" var 30:e sekund – utan att hämta ny data
+setInterval(() => {
+  if (!lastResult) return;
+  lastResult.now = stockholmNow();
+  render(lastResult, direction);
+}, 30 * 1000);
+
+// Hämta ny data var 5:e minut, men bara när sidan syns (sparar API-kvoten)
+setInterval(() => {
+  if (document.visibilityState === "visible") load();
+}, 5 * 60 * 1000);
+
+// När man går tillbaka till sidan: hämta nytt om datan är äldre än 1 minut
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && Date.now() - lastLoad > 60 * 1000) load();
+});
 
 load();
 </script>
